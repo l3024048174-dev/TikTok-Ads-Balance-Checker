@@ -2,6 +2,8 @@
 
 Chrome extension for batch-checking TikTok Ads account balances, with automatic balance selection and optional reuse of captured payment requests.
 
+This is an independent third-party extension and is not affiliated with or endorsed by TikTok. The original wallet-and-balance icon was designed for this project and uses no TikTok logo or artwork. TikTok's [design guidelines](https://developers.tiktok.com/docs/en/getting-started-design-guidelines) were consulted when selecting an original icon.
+
 TikTok 广告余额查询浏览器扩展
 
 粘贴广告户名称和广告户 ID，扩展会从文本中提取 19 位 ID，批量查询 TikTok 广告管理平台付款页余额，并把结果按广告户名称、ID 和余额输出。

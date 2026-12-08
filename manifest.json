@@ -1,14 +1,31 @@
 {
   "manifest_version": 3,
   "name": "TikTok 广告余额查询",
-  "version": "1.1.2",
-  "description": "批量查询 TikTok 广告账户余额，支持捕获并自动尝试复用余额接口。",
+  "version": "1.1.4",
+  "description": "独立第三方 TikTok Ads 广告账户余额批量查询扩展。",
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
   "action": {
     "default_popup": "popup.html",
-    "default_title": "TikTok 广告余额查询"
+    "default_title": "TikTok 广告余额查询",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png"
+    }
   },
-  "permissions": ["tabs", "scripting", "storage", "webRequest"],
-  "host_permissions": ["https://ads.tiktok.com/*"],
+  "permissions": [
+    "tabs",
+    "scripting",
+    "storage",
+    "webRequest"
+  ],
+  "host_permissions": [
+    "https://ads.tiktok.com/*"
+  ],
   "background": {
     "service_worker": "background.js"
   }
