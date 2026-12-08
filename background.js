@@ -122,24 +122,24 @@ function extractBalance(expectedBcid) {
   const snippet = (rawText || "")
     .split(/\n+/)
     .map((s) => s.trim())
-    .filter((l) => /额度|余额|信用|预算|资金|可用|USD|美元/.test(l))
+    .filter((l) => /额度|余额|信用|预算|资金|可用|USD|美元|budget|remaining|credit|unlimited/i.test(l))
     .slice(0, 15)
     .join("  /  ")
     .slice(0, 500);
 
   const isLoginUrl = /login|signin|sign-in|sign_in/i.test(href);
   const hasPayment = /付款|支付|结算|payment|budget/i.test(bodyText);
-  if (/\/forbidden(?:[/?#]|$)/i.test(href) || /权限不足|暂无权限|禁止访问|没有当前页面的权限/i.test(bodyText)) {
+  if (/\/forbidden(?:[/?#]|$)/i.test(href) || /权限不足|暂无权限|禁止访问|没有当前页面的权限|insufficient permissions?|no permission|access denied|permission denied|not authori[sz]ed/i.test(bodyText)) {
     return { status: "nopermission", message: "暂无权限，请确认 BC 主体", pageUrl, snippet };
   }
 
   if (isLoginUrl && !hasPayment) {
     return { status: "auth", message: "登录已失效，请在浏览器重新登录 TikTok 广告管理平台", pageUrl };
   }
-  if (/请登录|登录后|Sign in|Log in|sign in|log in/i.test(bodyText) && !hasPayment) {
+  if (/请登录|登录后|\b(?:sign|log)\s*in\b/i.test(bodyText) && !hasPayment) {
     return { status: "auth", message: "登录已失效，请在浏览器重新登录 TikTok 广告管理平台", pageUrl };
   }
-  if (/无权|没有权限|无权限|not authorized|permission denied|访问受限|账户不存在|账号不存在|not found|不存在/i.test(bodyText)) {
+  if (/无权|没有权限|无权限|访问受限|账户不存在|账号不存在|not found|不存在/i.test(bodyText)) {
     return { status: "notfound", message: "无权限访问或账户不存在", pageUrl, snippet };
   }
 
@@ -149,25 +149,29 @@ function extractBalance(expectedBcid) {
     return { status: "notfound", message: "付款页显示的广告户 ID 与查询 ID 不一致", pageUrl };
   }
 
-  const ready = /付款/.test(bodyText) && /财务资产|交易活动|下次|预算|结算/.test(bodyText);
+  const ready = /付款|支付|结算|payment/i.test(bodyText)
+    && /财务资产|交易活动|下次|预算|结算|payment (?:portfolio|funds)|financial assets?|transactions?|next (?:monthly invoice|billing)|budget/i.test(bodyText);
   if (!ready) {
     return null;
   }
 
   const lines = rawText.split(/\r?\n/).map(norm).filter(Boolean);
-  const budgetStart = lines.findIndex((line) => line === "预算" || /^预算\s+/.test(line));
-  const budgetEnd = lines.findIndex((line, index) => index > budgetStart && /^(财务资产组合|付款资金|交易活动)/.test(line));
+  const budgetStart = lines.findIndex((line) => /^(?:预算|budget)(?:\s|[:：]|$)/i.test(line));
+  const budgetEnd = lines.findIndex((line, index) => index > budgetStart
+    && /^(?:财务资产组合|付款资金|交易活动|financial assets?|payment (?:portfolio|funds|methods?)|transactions?\b)/i.test(line));
   const budgetText = budgetStart >= 0
     ? lines.slice(budgetStart, budgetEnd >= 0 ? budgetEnd : undefined).join(" ")
     : "";
-  const unlimited = /(?:^|\s)不限(?:\s|$)/.test(budgetText);
-  const hasRemaining = /剩余预算/.test(bodyText);
-  const hasBudget = budgetStart >= 0 || /你的.{0,16}预算为|已花费预算|剩余预算/.test(bodyText);
+  const remainingLabel = "剩余预算|\\bremaining\\s+budget\\b";
+  const hasRemaining = new RegExp(remainingLabel, "i").test(bodyText) || /\bremaining\b/i.test(budgetText);
+  const hasBudget = budgetStart >= 0 || hasRemaining
+    || /你的.{0,16}预算为|已花费预算|\byour (?:[\w-]+\s+){0,3}budget\s+is\b|\bspent budget\b/i.test(bodyText);
+  const unlimited = /(?:^|\s)(?:不限|unlimited)(?=\s|[.!。]|$)/i.test(budgetText);
   const amountAfterLabel = (text, label) => {
     // Only accept a USD amount directly after the label, without crossing another field.
     const pattern = new RegExp(
       "(?:" + label + ")\\s*[：:❔?？]*\\s*(-?)\\s*(\\$\\s*)?(\\d+(?:,\\d{3})*\\.\\d{2})(?![\\d.,])\\s*(USD\\b|美元)?",
-      "g",
+      "gi",
     );
     for (const match of text.matchAll(pattern)) {
       if (match[2] || match[4]) return match[1] + match[3];
@@ -175,13 +179,18 @@ function extractBalance(expectedBcid) {
     return null;
   };
 
-  const remaining = amountAfterLabel(bodyText, "剩余预算");
+  // The English budget card also uses the short label "Remaining".
+  const remaining = amountAfterLabel(budgetText, "剩余预算|\\bremaining(?:\\s+budget)?\\b")
+    ?? amountAfterLabel(bodyText, remainingLabel);
   if (remaining !== null) {
     return { status: "ok", type: "剩余预算", amount: remaining, source: "page", pageUrl };
   }
 
   if (!hasRemaining && (unlimited || !hasBudget)) {
-    const credit = amountAfterLabel(bodyText, "可用(?:信用|信任)额度|可借用(?:用)?额度");
+    const credit = amountAfterLabel(
+      bodyText,
+      "可用(?:信用|信任)额度|可借用(?:用)?额度|\\bavailable\\s+(?:credit|trust)(?:\\s+(?:balance|line|limit|amount))?\\b",
+    );
     if (credit !== null) {
       return {
         status: unlimited ? "ok" : "creditCandidate",
