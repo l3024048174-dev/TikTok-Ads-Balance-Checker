@@ -305,18 +305,18 @@ async function queryBatch(bcids, reportProgress = () => {}) {
 
   async function runAccount(index, retry = false) {
     const bcid = bcids[index];
-    reportProgress({ phase: retry ? "retrying" : "started", bcid, done, total });
+    await reportProgress({ phase: retry ? "retrying" : "started", bcid, done, total });
     try {
       results[index] = await queryOne(bcid, retry);
     } catch (error) {
       results[index] = { bcid, status: "error", message: "查询失败：" + (error?.message || error) };
     }
     if (!retry && results[index].retryable) {
-      reportProgress({ phase: "retryQueued", bcid, done, total });
+      await reportProgress({ phase: "retryQueued", bcid, done, total });
       return;
     }
     done += 1;
-    reportProgress({ phase: "completed", bcid, done, total });
+    await reportProgress({ phase: "completed", bcid, done, total, result: results[index] });
   }
 
   async function runWorker() {
@@ -349,10 +349,26 @@ async function getLatestBatch() {
 async function runBalanceBatch(batch, bcids) {
   const saveStarted = withTimeout(chrome.storage.session.set({ [BATCH_STORAGE_KEY]: batch }), 1500).catch(() => {});
   chrome.storage.local.set({ lastBcids: batch.input }).catch(() => {});
-  const updateProgress = ({ phase, bcid, done }) => {
+  let progressWrite = Promise.resolve();
+  const updateProgress = async ({ phase, bcid, done, result }) => {
     batch.done = done;
     delete batch.pending[bcid];
-    if (phase !== "completed") batch.pending[bcid] = phase;
+    if (phase === "started" || phase === "retrying" || phase === "retryQueued") {
+      batch.pending[bcid] = phase;
+    } else if (phase === "completed") {
+      batch.results[batch.bcids.indexOf(bcid)] = result;
+    }
+    const snapshot = { ...batch, pending: { ...batch.pending }, results: [...batch.results] };
+    progressWrite = progressWrite.then(() => withTimeout(
+      chrome.storage.session.set({ [BATCH_STORAGE_KEY]: snapshot }),
+      2000,
+    )).catch(() => {});
+    await progressWrite;
+    try {
+      await chrome.runtime.sendMessage({ type: "batchProgress", batchId: batch.batchId, phase, bcid, done, total: batch.total }).catch(() => {});
+    } catch {
+      // The popup may be closed.
+    }
   };
   let outcome;
   try {
@@ -385,7 +401,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       return;
     }
     latestBatch = {
-      status: "running", input: String(msg.input || ""), total: bcids.length, done: 0, pending: {},
+      status: "running",
+      batchId: typeof msg.batchId === "string" ? msg.batchId : "",
+      input: String(msg.input || ""),
+      bcids,
+      total: bcids.length,
+      done: 0,
+      pending: {},
+      results: new Array(bcids.length).fill(null),
     };
     sendResponse({ batch: latestBatch });
     runBalanceBatch(latestBatch, bcids).catch((error) => {
