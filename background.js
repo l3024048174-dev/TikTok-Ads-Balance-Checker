@@ -302,14 +302,19 @@ async function queryBatch(bcids, reportProgress = () => {}) {
   const results = new Array(total);
   let nextIndex = 0;
   let done = 0;
+  const queryTimes = new Array(total).fill(0);
 
   async function runAccount(index, retry = false) {
     const bcid = bcids[index];
     await reportProgress({ phase: retry ? "retrying" : "started", bcid, done, total });
+    const startedAt = Date.now();
     try {
       results[index] = await queryOne(bcid, retry);
     } catch (error) {
       results[index] = { bcid, status: "error", message: "查询失败：" + (error?.message || error) };
+    } finally {
+      queryTimes[index] += Date.now() - startedAt;
+      results[index].queryMs = queryTimes[index];
     }
     if (!retry && results[index].retryable) {
       await reportProgress({ phase: "retryQueued", bcid, done, total });
@@ -326,9 +331,12 @@ async function queryBatch(bcids, reportProgress = () => {}) {
   }
 
   await Promise.all(Array.from({ length: Math.min(total, CONCURRENCY) }, runWorker));
-  for (let index = 0; index < total; index += 1) {
-    if (results[index].retryable) await runAccount(index, true);
+  const retryIndexes = results.map((result, index) => result.retryable ? index : -1).filter((index) => index >= 0);
+  let nextRetry = 0;
+  async function runRetryWorker() {
+    while (nextRetry < retryIndexes.length) await runAccount(retryIndexes[nextRetry++], true);
   }
+  await Promise.all(Array.from({ length: Math.min(retryIndexes.length, CONCURRENCY) }, runRetryWorker));
   return results;
 }
 
@@ -378,7 +386,7 @@ async function runBalanceBatch(batch, bcids) {
   }
   // Keep the batch available while its final snapshot is being saved.
   await saveStarted;
-  const finished = { ...batch, ...outcome, pending: {} };
+  const finished = { ...batch, ...outcome, elapsedMs: Date.now() - batch.startedAt, pending: {} };
   await withTimeout(chrome.storage.session.set({ [BATCH_STORAGE_KEY]: finished }), 1500).catch(() => {});
   latestBatch = finished;
 }
@@ -406,6 +414,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       input: String(msg.input || ""),
       bcids,
       total: bcids.length,
+      startedAt: Date.now(),
       done: 0,
       pending: {},
       results: new Array(bcids.length).fill(null),

@@ -126,7 +126,8 @@ function showBatch(batch) {
   lastReportMeta = { prefix, suffix };
   const accountNames = new Map(accounts.map((a) => [a.bcid, a.accountName]));
   const successCount = batch.results.filter((entry) => entry.status === "ok").length;
-  msgEl.textContent = "查询完成，成功 " + successCount + " / " + batch.total;
+  const elapsedSeconds = Math.max(0, (batch.elapsedMs ?? (Date.now() - batch.startedAt)) / 1000);
+  msgEl.textContent = "查询完成，成功 " + successCount + " / " + batch.total + "，总耗时 " + elapsedSeconds.toFixed(1) + " 秒";
   renderResults(batch.results.map((r) => ({
     ...r,
     accountName: accountNames.get(r.bcid) || "广告户名称未提供",
@@ -185,7 +186,8 @@ function renderResults(results) {
     const tdStatus = document.createElement("td");
     tdStatus.textContent = statusText(r);
     const source = r.source === "api" ? "读取来源：接口" : r.source === "page" ? "读取来源：付款页" : "";
-    tdStatus.title = [r.message, source, r.pageUrl && "实际页面：" + r.pageUrl].filter(Boolean).join("\n");
+    const queryTime = Number.isFinite(r.queryMs) ? "查询耗时：" + (r.queryMs / 1000).toFixed(1) + " 秒" : "";
+    tdStatus.title = [r.message, source, queryTime, r.pageUrl && "实际页面：" + r.pageUrl].filter(Boolean).join("\n");
 
     tr.appendChild(tdName);
     tr.appendChild(tdBcid);
