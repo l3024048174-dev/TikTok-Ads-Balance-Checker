@@ -1,5 +1,10 @@
 const PAYMENT_BASE = "https://ads.tiktok.com/i18n/account/payment?aadvid=";
 const ACCOUNT_ID = /^\d{19}$/;
+const CONCURRENCY = 4;
+const PAYMENT_TIMEOUT_MS = 45000;
+const RETRY_TIMEOUT_MS = 15000;
+const PAGE_START_GAP_MS = 650;
+let nextPaymentStartAt = 0;
 
 function isPaymentQuery(url, method) {
   const endpoint = new URL(url);
@@ -56,7 +61,8 @@ function parseApiBalance(responseText, bcid) {
 }
 
 async function queryCapturedApi(bcid) {
-  const { paymentQuery } = await chrome.storage.local.get("paymentQuery");
+  const saved = await withTimeout(chrome.storage.local.get("paymentQuery"), 1200);
+  const { paymentQuery } = saved || {};
   const sourceBcid = paymentQuery?.sourceBcid;
   const requests = paymentQuery?.requests || [];
   if (!ACCOUNT_ID.test(bcid) || !sourceBcid || !requests.length) return null;
@@ -96,6 +102,18 @@ async function queryCapturedApi(bcid) {
 
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
+}
+
+async function withTimeout(operation, timeoutMs) {
+  let timer;
+  try {
+    return await Promise.race([
+      operation,
+      new Promise((resolve) => { timer = setTimeout(() => resolve(null), timeoutMs); }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function showBanner() {
@@ -202,21 +220,35 @@ function extractBalance(expectedBcid) {
   const message = hasBudget && !unlimited
     ? "尚未读取到剩余预算金额"
     : "尚未读取到可用信用额度";
-  return { status: "notfound", message, pageUrl, snippet };
+  return { status: "notfound", message, pageUrl, snippet, retryable: true };
 }
 
-async function queryOne(bcid) {
-  const apiResult = await queryCapturedApi(bcid).catch(() => null);
-  if (apiResult) return apiResult;
-  const url = PAYMENT_BASE + bcid;
-  let tab;
-  try {
-    tab = await chrome.tabs.create({ url, active: false });
-  } catch (e) {
-    return { bcid, status: "error", message: "打开页面失败：" + (e && e.message ? e.message : e) };
+async function queryOne(bcid, retry = false) {
+  if (!retry) {
+    const apiResult = await queryCapturedApi(bcid).catch(() => null);
+    if (apiResult) return apiResult;
   }
-  const tabId = tab.id;
-  const deadline = Date.now() + 45000;
+  const now = Date.now();
+  const startAt = Math.max(now, nextPaymentStartAt);
+  nextPaymentStartAt = startAt + PAGE_START_GAP_MS;
+  if (startAt > now) await sleep(startAt - now);
+  const url = PAYMENT_BASE + bcid;
+  let tabId;
+  try {
+    const openingTab = chrome.tabs.create({ url, active: false });
+    const tab = await withTimeout(openingTab, 5000);
+    tabId = tab?.id;
+    if (tabId == null) {
+      // A late tab still belongs to this attempt and must be closed.
+      openingTab.then((lateTab) => {
+        if (lateTab?.id != null) return chrome.tabs.remove(lateTab.id);
+      }).catch(() => {});
+      return { bcid, status: "error", message: "打开付款页超时", retryable: true };
+    }
+  } catch (e) {
+    return { bcid, status: "error", message: "打开页面失败：" + (e?.message || e), retryable: true };
+  }
+  const deadline = Date.now() + (retry ? RETRY_TIMEOUT_MS : PAYMENT_TIMEOUT_MS);
   let lastResult = null;
   let creditCandidate = null;
   let creditCandidateSince = 0;
@@ -224,14 +256,17 @@ async function queryOne(bcid) {
     while (Date.now() < deadline) {
       let res = null;
       try {
-        const results = await chrome.scripting.executeScript({
+        const injection = chrome.scripting.executeScript({
           target: { tabId },
           func: extractBalance,
           args: [bcid],
+          injectImmediately: true,
         });
-        if (results && results[0] && results[0].result) {
-          res = results[0].result;
+        const results = await withTimeout(injection, Math.min(8000, Math.max(0, deadline - Date.now())));
+        if (results === null) {
+          return { bcid, status: "error", message: "付款页无响应", retryable: true };
         }
+        res = results[0]?.result;
       } catch (e) {
         // tab 尚未就绪或正在跳转，继续等待
       }
@@ -250,50 +285,72 @@ async function queryOne(bcid) {
         if (res.status !== "notfound") return res;
         lastResult = res;
       }
-      await sleep(1000);
+      await sleep(Math.max(0, Math.min(1000, deadline - Date.now())));
     }
     if (lastResult) {
       lastResult.message = "等待付款页超时：" + lastResult.message;
       return lastResult;
     }
-    return { bcid, status: "error", message: "查询超时" };
+    return { bcid, status: "error", message: "等待付款页超时", retryable: true };
   } finally {
-    if (tabId != null) {
-      chrome.tabs.remove(tabId).catch(() => {});
-    }
+    await withTimeout(chrome.tabs.remove(tabId), 1500).catch(() => {});
   }
 }
 
-async function queryBatch(bcids, reportProgress) {
-  const CONCURRENCY = 3;
-  const results = [];
-  let done = 0;
+async function queryBatch(bcids, reportProgress = () => {}) {
   const total = bcids.length;
-  for (let i = 0; i < bcids.length; i += CONCURRENCY) {
-    const chunk = bcids.slice(i, i + CONCURRENCY);
-    const chunkResults = await Promise.all(chunk.map((b) => queryOne(b)));
-    for (const r of chunkResults) {
-      results.push(r);
-      done += 1;
-      if (reportProgress) {
-        reportProgress(done, total, r);
-      }
+  const results = new Array(total);
+  let nextIndex = 0;
+  let done = 0;
+
+  async function runAccount(index, retry = false) {
+    const bcid = bcids[index];
+    reportProgress({ phase: retry ? "retrying" : "started", bcid, done, total });
+    try {
+      results[index] = await queryOne(bcid, retry);
+    } catch (error) {
+      results[index] = { bcid, status: "error", message: "查询失败：" + (error?.message || error) };
     }
+    if (!retry && results[index].retryable) {
+      reportProgress({ phase: "retryQueued", bcid, done, total });
+      return;
+    }
+    done += 1;
+    reportProgress({ phase: "completed", bcid, done, total });
+  }
+
+  async function runWorker() {
+    while (nextIndex < total) {
+      await runAccount(nextIndex++);
+    }
+  }
+
+  await Promise.all(Array.from({ length: Math.min(total, CONCURRENCY) }, runWorker));
+  for (let index = 0; index < total; index += 1) {
+    if (results[index].retryable) await runAccount(index, true);
   }
   return results;
 }
 
+let batchRunning = false;
+
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg && msg.type === "queryBatch") {
-    const bcids = Array.isArray(msg.bcids) ? msg.bcids.filter((id) => typeof id === "string" && ACCOUNT_ID.test(id)) : [];
-    const reportProgress = (done, total, item) => {
+    if (batchRunning) {
+      sendResponse({ error: "已有一批查询正在运行，请稍后再试" });
+      return;
+    }
+    const bcids = Array.isArray(msg.bcids) ? [...new Set(msg.bcids.filter((id) => typeof id === "string" && ACCOUNT_ID.test(id)))] : [];
+    const reportProgress = (progress) => {
       try {
-        chrome.runtime.sendMessage({ type: "batchProgress", done, total, item }).catch(() => {});
-      } catch (e) {
-        // popup 可能已关闭，忽略
+        chrome.runtime.sendMessage({ type: "batchProgress", batchId: msg.batchId, ...progress }).catch(() => {});
+      } catch {
+        // Progress updates are optional when the popup has closed.
       }
     };
+    batchRunning = true;
     queryBatch(bcids, reportProgress)
+      .finally(() => { batchRunning = false; })
       .then((results) => sendResponse({ type: "batchDone", results }))
       .catch((e) => {
         sendResponse({ type: "batchDone", results: [], error: e && e.message ? e.message : String(e) });

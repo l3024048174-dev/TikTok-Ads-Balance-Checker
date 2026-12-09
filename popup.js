@@ -11,6 +11,9 @@ const msgEl = document.getElementById("msg");
 
 let lastResults = [];
 let lastReportMeta = { prefix: "", suffix: "" };
+let activeBatchId = null;
+const activeQueries = new Map();
+const queuedRetries = new Set();
 
 function parseBcids() {
   const lines = textarea.value.split(/\r?\n/);
@@ -75,6 +78,8 @@ async function query() {
     return;
   }
   msgEl.textContent = "识别到 " + accounts.length + " 个广告户 ID，开始查询…";
+  activeQueries.clear();
+  queuedRetries.clear();
   lastReportMeta = { prefix, suffix };
   if (chrome.storage) {
     chrome.storage.local.set({ lastBcids: textarea.value }).catch(() => {});
@@ -92,11 +97,15 @@ async function query() {
 
   let resp;
   try {
-    resp = await chrome.runtime.sendMessage({ type: "queryBatch", bcids: accounts.map((a) => a.bcid) });
+    activeBatchId = crypto.randomUUID();
+    resp = await chrome.runtime.sendMessage({
+      type: "queryBatch", batchId: activeBatchId, bcids: accounts.map((a) => a.bcid),
+    });
   } catch (e) {
     msgEl.textContent = "查询失败：" + (e && e.message ? e.message : e);
     return;
   } finally {
+    activeBatchId = null;
     btn.disabled = false;
     progress.hidden = true;
   }
@@ -105,6 +114,8 @@ async function query() {
     return;
   }
   const accountNames = new Map(accounts.map((a) => [a.bcid, a.accountName]));
+  const successCount = resp.results.filter((entry) => entry.status === "ok").length;
+  msgEl.textContent = "查询完成，成功 " + successCount + " / " + accounts.length;
   renderResults((resp && resp.results ? resp.results : []).map((r) => ({
     ...r,
     accountName: accountNames.get(r.bcid) || "广告户名称未提供",
@@ -207,9 +218,21 @@ function copyResults() {
 }
 
 chrome.runtime.onMessage.addListener((msg) => {
-  if (msg && msg.type === "batchProgress") {
-    progText.textContent = msg.done + " / " + msg.total;
+  if (msg?.type === "batchProgress" && activeBatchId && msg.batchId === activeBatchId) {
+    if (msg.phase === "started" || msg.phase === "retrying") {
+      activeQueries.set(msg.bcid, msg.phase === "retrying");
+      queuedRetries.delete(msg.bcid);
+    } else {
+      activeQueries.delete(msg.bcid);
+      if (msg.phase === "retryQueued") queuedRetries.add(msg.bcid);
+    }
+    progText.textContent = msg.done + " / " + msg.total + (activeQueries.size ? "（" + activeQueries.size + " 个查询中）" : "");
     progFill.style.width = Math.round((msg.done / msg.total) * 100) + "%";
+    const running = Array.from(activeQueries, ([id, retry]) => retry ? id + "（重试）" : id);
+    msgEl.textContent = [
+      running.length ? "正在查询：" + running.join("、") : "",
+      queuedRetries.size ? queuedRetries.size + " 个广告户等待首轮结束后重试" : "",
+    ].filter(Boolean).join("。");
   }
 });
 
