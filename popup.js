@@ -8,15 +8,14 @@ const result = document.getElementById("result");
 const reportPreview = document.getElementById("reportPreview");
 const tbody = document.getElementById("tbody");
 const msgEl = document.getElementById("msg");
+const copyStatus = document.getElementById("copyStatus");
 
 let lastResults = [];
 let lastReportMeta = { prefix: "", suffix: "" };
-let activeBatchId = null;
-const activeQueries = new Map();
-const queuedRetries = new Set();
+let batchPoll;
 
-function parseBcids() {
-  const lines = textarea.value.split(/\r?\n/);
+function parseBcids(input = textarea.value) {
+  const lines = input.split(/\r?\n/);
   const seen = new Set();
   const rows = lines.map((line) => line.trim()).filter(Boolean);
   const isName = (s) => {
@@ -71,55 +70,86 @@ function parseBcids() {
 
 async function query() {
   if (btn.disabled) return;
-  const { accounts, prefix, suffix } = parseBcids();
+  const input = textarea.value;
+  const { accounts } = parseBcids(input);
   if (!accounts.length) {
     msgEl.textContent = "没有识别到 19 位广告户 ID，请粘贴广告户名称和 ID";
     textarea.focus();
     return;
   }
   msgEl.textContent = "识别到 " + accounts.length + " 个广告户 ID，开始查询…";
-  activeQueries.clear();
-  queuedRetries.clear();
-  lastReportMeta = { prefix, suffix };
-  if (chrome.storage) {
-    chrome.storage.local.set({ lastBcids: textarea.value }).catch(() => {});
-  }
-
   btn.disabled = true;
-  result.hidden = true;
-  reportPreview.hidden = true;
-  tbody.innerHTML = "";
-  lastResults = [];
   copyBtn.disabled = true;
-  progress.hidden = false;
-  progText.textContent = "0 / " + accounts.length;
-  progFill.style.width = "0%";
-
-  let resp;
+  copyStatus.textContent = "";
   try {
-    activeBatchId = crypto.randomUUID();
-    resp = await chrome.runtime.sendMessage({
-      type: "queryBatch", batchId: activeBatchId, bcids: accounts.map((a) => a.bcid),
+    const response = await chrome.runtime.sendMessage({
+      type: "queryBatch", input, bcids: accounts.map((a) => a.bcid),
     });
-  } catch (e) {
-    msgEl.textContent = "查询失败：" + (e && e.message ? e.message : e);
-    return;
-  } finally {
-    activeBatchId = null;
-    btn.disabled = false;
-    progress.hidden = true;
+    if (!response?.batch) throw new Error(response?.error || "后台未启动查询");
+    showBatch(response.batch);
+  } catch (error) {
+    msgEl.textContent = "查询失败：" + error.message;
+    showBatch();
   }
-  if (resp?.error || !Array.isArray(resp?.results)) {
-    msgEl.textContent = "查询失败：" + (resp?.error || "后台未返回查询结果");
+}
+
+function showBatch(batch) {
+  clearTimeout(batchPoll);
+  const running = batch?.status === "running";
+  btn.disabled = running;
+  progress.hidden = !running;
+  if (running) {
+    result.hidden = true;
+    reportPreview.hidden = true;
+    copyBtn.disabled = true;
+    const pending = Object.entries(batch.pending);
+    const active = pending.filter(([, phase]) => phase !== "retryQueued");
+    const queued = pending.length - active.length;
+    progText.textContent = batch.done + " / " + batch.total + (active.length ? "（" + active.length + " 个查询中）" : "");
+    progFill.style.width = Math.round((batch.done / batch.total) * 100) + "%";
+    const ids = active.map(([id, phase]) => phase === "retrying" ? id + "（重试）" : id);
+    msgEl.textContent = [
+      ids.length ? "正在查询：" + ids.join("、") : "正在处理查询任务…",
+      queued ? queued + " 个广告户等待首轮结束后重试" : "",
+    ].filter(Boolean).join("。");
+    batchPoll = setTimeout(refreshBatch, 700);
     return;
   }
+  if (batch?.status === "error") {
+    msgEl.textContent = "查询失败：" + batch.error;
+  }
+  if (batch?.status !== "completed") {
+    copyBtn.disabled = result.hidden || !lastResults.length;
+    return;
+  }
+  const { accounts, prefix, suffix } = parseBcids(batch.input);
+  lastReportMeta = { prefix, suffix };
   const accountNames = new Map(accounts.map((a) => [a.bcid, a.accountName]));
-  const successCount = resp.results.filter((entry) => entry.status === "ok").length;
-  msgEl.textContent = "查询完成，成功 " + successCount + " / " + accounts.length;
-  renderResults((resp && resp.results ? resp.results : []).map((r) => ({
+  const successCount = batch.results.filter((entry) => entry.status === "ok").length;
+  msgEl.textContent = "查询完成，成功 " + successCount + " / " + batch.total;
+  renderResults(batch.results.map((r) => ({
     ...r,
     accountName: accountNames.get(r.bcid) || "广告户名称未提供",
   })));
+}
+
+async function refreshBatch(restoreInput = false) {
+  try {
+    const response = await chrome.runtime.sendMessage({ type: "getBalanceBatch" });
+    if (!response || response.error) throw new Error(response?.error || "后台未返回查询状态");
+    if (restoreInput && !textarea.value) {
+      textarea.value = response.batch?.input || "";
+      if (!textarea.value) {
+        chrome.storage.local.get("lastBcids").then((saved) => {
+          if (!textarea.value && !btn.disabled) textarea.value = saved.lastBcids || "";
+        }).catch(() => {});
+      }
+    }
+    showBatch(response.batch);
+  } catch {
+    msgEl.textContent = "暂时无法读取查询状态，正在重连…";
+    batchPoll = setTimeout(() => refreshBatch(restoreInput), 1500);
+  }
 }
 
 function statusText(r) {
@@ -185,7 +215,7 @@ function buildReportHtml(results) {
   const blocks = results.map((r) => {
     const balance = r.status === "ok"
       ? "$" + escapeHtml(r.amount)
-      : (r.status === "nopermission" ? '<span class="permission-note">确认BC主体！</span>' : "-");
+      : (r.status === "nopermission" ? '<span class="permission-note" style="color:#dc2626;font-weight:700">确认BC主体！</span>' : "-");
     return `<div>广告户：${escapeHtml(r.accountName || "广告户名称未提供")}<br>广告户ID：${escapeHtml(r.bcid)}<br>余额：${balance}</div>`;
   }).join("<br><br>");
   const suffix = lastReportMeta.suffix
@@ -194,47 +224,32 @@ function buildReportHtml(results) {
   return [prefix, blocks, suffix].filter(Boolean).join("<br><br>");
 }
 
-function copyResults() {
+async function copyResults() {
   if (!lastResults.length) return;
+  const count = lastResults.length;
+  copyStatus.textContent = "";
   const blocks = lastResults.map((r) => {
     const balance = r.status === "ok" ? "$" + r.amount : (r.status === "nopermission" ? "确认BC主体！" : "-");
     return ["广告户：" + (r.accountName || "广告户名称未提供"), "广告户ID：" + r.bcid, "余额：" + balance].join("\n");
   });
   const text = [lastReportMeta.prefix, blocks.join("\n\n"), lastReportMeta.suffix].filter(Boolean).join("\n\n");
   const html = buildReportHtml(lastResults);
-  const clipboardWrite = navigator.clipboard.write && typeof ClipboardItem !== "undefined"
-    ? navigator.clipboard.write([new ClipboardItem({
+  try {
+    if (navigator.clipboard.write && typeof ClipboardItem !== "undefined") {
+      await navigator.clipboard.write([new ClipboardItem({
         "text/plain": new Blob([text], { type: "text/plain" }),
         "text/html": new Blob([html], { type: "text/html" }),
-      })])
-    : navigator.clipboard.writeText(text);
-  clipboardWrite
-    .then(() => {
-      msgEl.textContent = "已复制 " + lastResults.length + " 个广告户余额";
-    })
-    .catch(() => {
-      msgEl.textContent = "复制失败，请手动选中表格内容复制";
-    });
-}
-
-chrome.runtime.onMessage.addListener((msg) => {
-  if (msg?.type === "batchProgress" && activeBatchId && msg.batchId === activeBatchId) {
-    if (msg.phase === "started" || msg.phase === "retrying") {
-      activeQueries.set(msg.bcid, msg.phase === "retrying");
-      queuedRetries.delete(msg.bcid);
+      })]);
     } else {
-      activeQueries.delete(msg.bcid);
-      if (msg.phase === "retryQueued") queuedRetries.add(msg.bcid);
+      await navigator.clipboard.writeText(text);
     }
-    progText.textContent = msg.done + " / " + msg.total + (activeQueries.size ? "（" + activeQueries.size + " 个查询中）" : "");
-    progFill.style.width = Math.round((msg.done / msg.total) * 100) + "%";
-    const running = Array.from(activeQueries, ([id, retry]) => retry ? id + "（重试）" : id);
-    msgEl.textContent = [
-      running.length ? "正在查询：" + running.join("、") : "",
-      queuedRetries.size ? queuedRetries.size + " 个广告户等待首轮结束后重试" : "",
-    ].filter(Boolean).join("。");
+    copyStatus.classList.remove("copy-error");
+    copyStatus.textContent = "✓ 复制成功，已复制 " + count + " 条结果";
+  } catch {
+    copyStatus.classList.add("copy-error");
+    copyStatus.textContent = "复制失败，请手动选中结果文本复制";
   }
-});
+}
 
 btn.addEventListener("click", query);
 copyBtn.addEventListener("click", copyResults);
@@ -244,16 +259,8 @@ textarea.addEventListener("keydown", (e) => {
   }
 });
 
-if (chrome.storage) {
-  chrome.storage.local
-    .get("lastBcids")
-    .then((v) => {
-      if (v && v.lastBcids) {
-        textarea.value = v.lastBcids;
-      }
-    })
-    .catch(() => {});
-}
+btn.disabled = true;
+refreshBatch(true);
 
 const capStart = document.getElementById("capStart");
 const capStop = document.getElementById("capStop");

@@ -73,6 +73,14 @@ tr.err td { color: #dc2626; }
 
 .msg { margin-top: 10px; font-size: 12px; color: #666; }
 
+.copy-status:not(:empty) {
+  margin-top: 8px;
+  font-size: 12px;
+  color: #15803d;
+  font-weight: 600;
+}
+.copy-status.copy-error { color: #b91c1c; }
+
 .report-preview {
   margin-top: 10px;
   padding: 10px;

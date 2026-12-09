@@ -332,30 +332,66 @@ async function queryBatch(bcids, reportProgress = () => {}) {
   return results;
 }
 
-let batchRunning = false;
+let latestBatch;
+const BATCH_STORAGE_KEY = "latestBalanceBatch";
+
+async function getLatestBatch() {
+  if (latestBatch) return latestBatch;
+  const saved = await chrome.storage.session.get(BATCH_STORAGE_KEY);
+  if (latestBatch) return latestBatch;
+  const batch = saved[BATCH_STORAGE_KEY];
+  if (batch?.status === "running") {
+    return { ...batch, status: "error", error: "浏览器中断了后台查询，请重新查询" };
+  }
+  return batch;
+}
+
+async function runBalanceBatch(batch, bcids) {
+  const saveStarted = withTimeout(chrome.storage.session.set({ [BATCH_STORAGE_KEY]: batch }), 1500).catch(() => {});
+  chrome.storage.local.set({ lastBcids: batch.input }).catch(() => {});
+  const updateProgress = ({ phase, bcid, done }) => {
+    batch.done = done;
+    delete batch.pending[bcid];
+    if (phase !== "completed") batch.pending[bcid] = phase;
+  };
+  let outcome;
+  try {
+    outcome = { status: "completed", results: await queryBatch(bcids, updateProgress) };
+  } catch (error) {
+    outcome = { status: "error", error: error?.message || String(error) };
+  }
+  // Keep the batch available while its final snapshot is being saved.
+  await saveStarted;
+  const finished = { ...batch, ...outcome, pending: {} };
+  await withTimeout(chrome.storage.session.set({ [BATCH_STORAGE_KEY]: finished }), 1500).catch(() => {});
+  latestBatch = finished;
+}
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-  if (msg && msg.type === "queryBatch") {
-    if (batchRunning) {
-      sendResponse({ error: "已有一批查询正在运行，请稍后再试" });
+  if (msg?.type === "getBalanceBatch") {
+    getLatestBatch()
+      .then((batch) => sendResponse({ batch }))
+      .catch(() => sendResponse({ error: "无法读取查询状态" }));
+    return true;
+  }
+  if (msg?.type === "queryBatch") {
+    if (latestBatch?.status === "running") {
+      sendResponse({ batch: latestBatch });
       return;
     }
     const bcids = Array.isArray(msg.bcids) ? [...new Set(msg.bcids.filter((id) => typeof id === "string" && ACCOUNT_ID.test(id)))] : [];
-    const reportProgress = (progress) => {
-      try {
-        chrome.runtime.sendMessage({ type: "batchProgress", batchId: msg.batchId, ...progress }).catch(() => {});
-      } catch {
-        // Progress updates are optional when the popup has closed.
-      }
+    if (!bcids.length) {
+      sendResponse({ error: "缺少可查询的广告户 ID" });
+      return;
+    }
+    latestBatch = {
+      status: "running", input: String(msg.input || ""), total: bcids.length, done: 0, pending: {},
     };
-    batchRunning = true;
-    queryBatch(bcids, reportProgress)
-      .finally(() => { batchRunning = false; })
-      .then((results) => sendResponse({ type: "batchDone", results }))
-      .catch((e) => {
-        sendResponse({ type: "batchDone", results: [], error: e && e.message ? e.message : String(e) });
-      });
-    return true;
+    sendResponse({ batch: latestBatch });
+    runBalanceBatch(latestBatch, bcids).catch((error) => {
+      latestBatch = { ...latestBatch, status: "error", error: error?.message || String(error) };
+    });
+    return;
   }
   if (msg && msg.type === "captureStart") {
     startCapture(msg.bcid)
