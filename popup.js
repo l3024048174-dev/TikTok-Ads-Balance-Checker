@@ -126,8 +126,8 @@ function showBatch(batch) {
   lastReportMeta = { prefix, suffix };
   const accountNames = new Map(accounts.map((a) => [a.bcid, a.accountName]));
   const successCount = batch.results.filter((entry) => entry.status === "ok").length;
-  const elapsedSeconds = Math.max(0, (batch.elapsedMs ?? (Date.now() - batch.startedAt)) / 1000);
-  msgEl.textContent = "查询完成，成功 " + successCount + " / " + batch.total + "，总耗时 " + elapsedSeconds.toFixed(1) + " 秒";
+  const elapsedText = Number.isFinite(batch.elapsedMs) ? "，总耗时 " + (batch.elapsedMs / 1000).toFixed(1) + " 秒" : "";
+  msgEl.textContent = "查询完成，成功 " + successCount + " / " + batch.total + elapsedText;
   renderResults(batch.results.map((r) => ({
     ...r,
     accountName: accountNames.get(r.bcid) || "广告户名称未提供",
