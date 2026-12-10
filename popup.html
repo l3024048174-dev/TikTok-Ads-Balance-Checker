@@ -15,11 +15,14 @@
 
     <div class="field">
       <label for="bcids">广告户名称 / ID 清单</label>
-      <textarea id="bcids" spellcheck="false" placeholder="BF-Example-MY-548-01&#10;7000000000000000001&#10;BF-Example-TH-548-02&#10;7000000000000000002"></textarea>
+      <textarea id="bcids" aria-describedby="inputCheck" spellcheck="false" placeholder="BF-Example-MY-548-01&#10;7000000000000000001&#10;BF-Example-TH-548-02&#10;7000000000000000002"></textarea>
+      <div id="inputCheck" class="input-check" aria-live="polite"></div>
     </div>
 
     <div class="actions">
       <button id="query" type="button">查询全部</button>
+      <button id="cancel" type="button" class="ghost" hidden>取消查询</button>
+      <button id="retry" type="button" class="ghost" hidden>仅重试失败</button>
       <button id="copy" type="button" class="ghost" disabled>复制结果</button>
     </div>
     <div id="copyStatus" class="copy-status" role="status"></div>
@@ -40,11 +43,11 @@
 
     <div class="report-preview" id="reportPreview" hidden></div>
 
-    <div class="msg" id="msg"></div>
+    <div class="msg" id="msg" role="status"></div>
 
     <div class="capture">
       <div class="cap-title">接口加速</div>
-      <div class="cap-desc">首次使用时点「开始捕获」，在付款页刷新或点「查看明细」，再回来点「保存接口」。之后批量查询会自动尝试接口，接口不可用时继续读取页面。</div>
+      <div class="cap-desc">普通查询时会自动捕获并在本机保存可复用接口，之后自动尝试接口；首次查询仍需读取付款页。手动捕获可作为补充，接口不可用时继续读取页面。</div>
       <div class="cap-actions">
         <button id="capStart" type="button" class="ghost">开始捕获</button>
         <button id="capStop" type="button" class="ghost" disabled>保存接口</button>

@@ -1,9 +1,15 @@
 const PAYMENT_BASE = "https://ads.tiktok.com/i18n/account/payment?aadvid=";
 const ACCOUNT_ID = /^\d{19}$/;
-const CONCURRENCY = 4;
+const CONCURRENCY = 3;
 const PAYMENT_TIMEOUT_MS = 45000;
 const RETRY_TIMEOUT_MS = 15000;
-const PAGE_START_GAP_MS = 650;
+const PAGE_START_GAP_MS = 350;
+const API_HEAD_START_MS = 750;
+const API_TIMEOUT_MS = 3500;
+const API_FAILURE_LIMIT = 2;
+const API_COOLDOWN_MS = 5 * 60 * 1000;
+const MAX_CACHED_BALANCES = 500;
+const automaticCaptureTabs = new Map();
 let nextPaymentStartAt = 0;
 
 function isPaymentQuery(url, method) {
@@ -15,12 +21,16 @@ function isPaymentQuery(url, method) {
 }
 
 function canReuseRequest(request, sourceBcid) {
-  if (!ACCOUNT_ID.test(sourceBcid) || !isPaymentQuery(request.url, request.method)) return false;
-  const body = request.body || "";
-  if (request.method === "POST" && !body) return false;
-  const params = decodeURIComponent(new URL(request.url).search + " " + body);
-  if (/token|secret|password|authorization|cookie|session[_-]?id|signature|x-bogus|x-gnarly/i.test(params)) return false;
-  return new RegExp("(?<!\\d)" + sourceBcid + "(?!\\d)").test(params);
+  try {
+    if (!ACCOUNT_ID.test(sourceBcid) || !isPaymentQuery(request.url, request.method)) return false;
+    const body = request.body || "";
+    if (typeof body !== "string" || (request.method === "POST" && !body)) return false;
+    const params = decodeURIComponent(new URL(request.url).search + " " + body);
+    if (/token|secret|password|authorization|cookie|session[_-]?id|signature|x-bogus|x-gnarly/i.test(params)) return false;
+    return new RegExp("(?<!\\d)" + sourceBcid + "(?!\\d)").test(params);
+  } catch {
+    return false;
+  }
 }
 
 function requestBodyText(requestBody) {
@@ -60,22 +70,20 @@ function parseApiBalance(responseText, bcid) {
   };
 }
 
-async function queryCapturedApi(bcid) {
-  const saved = await withTimeout(chrome.storage.local.get("paymentQuery"), 1200);
-  const { paymentQuery } = saved || {};
-  const sourceBcid = paymentQuery?.sourceBcid;
-  const requests = paymentQuery?.requests || [];
-  if (!ACCOUNT_ID.test(bcid) || !sourceBcid || !requests.length) return null;
+async function queryCapturedApi(bcid, paymentQuery, cancelSignal) {
+  const { sourceBcid, requests } = paymentQuery;
+  if (!ACCOUNT_ID.test(bcid) || !Array.isArray(requests) || !requests.length) return null;
 
-  const signal = AbortSignal.timeout(3500);
+  const signal = AbortSignal.any([cancelSignal, AbortSignal.timeout(API_TIMEOUT_MS)]);
   for (const request of requests.slice(0, 3)) {
     try {
       if (signal.aborted) break;
-      if (!canReuseRequest(request, sourceBcid)) continue;
-      const sourceId = new RegExp("(?<!\\d)" + sourceBcid + "(?!\\d)", "g");
+      const requestSourceBcid = request.sourceBcid || sourceBcid;
+      if (!canReuseRequest(request, requestSourceBcid)) continue;
+      const sourceId = new RegExp("(?<!\\d)" + requestSourceBcid + "(?!\\d)", "g");
       const url = request.url.replace(sourceId, bcid);
       const body = request.body?.replace(sourceId, bcid);
-      if (bcid !== sourceBcid && url === request.url && body === request.body) continue;
+      if (bcid !== requestSourceBcid && url === request.url && body === request.body) continue;
       const headers = {};
       if (body) headers["Content-Type"] = body.trimStart().startsWith("{") ? "application/json" : "application/x-www-form-urlencoded;charset=UTF-8";
       const response = await fetch(url, {
@@ -92,7 +100,7 @@ async function queryCapturedApi(bcid) {
       if (!/json/i.test(contentType)) continue;
       const responseText = await response.text();
       const parsed = parseApiBalance(responseText, bcid);
-      if (parsed) return { ...parsed, pageUrl: PAYMENT_BASE + bcid };
+      if (parsed) return { ...parsed, pageUrl: PAYMENT_BASE + bcid, queriedAt: Date.now() };
     } catch {
       // 请求签名、跨域规则或参数不匹配时，交由页面查询兜底。
     }
@@ -100,19 +108,22 @@ async function queryCapturedApi(bcid) {
   return null;
 }
 
-function sleep(ms) {
-  return new Promise((r) => setTimeout(r, ms));
-}
-
-async function withTimeout(operation, timeoutMs) {
+async function withTimeout(operation, timeoutMs, signal) {
   let timer;
+  let cancel;
   try {
     return await Promise.race([
-      operation,
-      new Promise((resolve) => { timer = setTimeout(() => resolve(null), timeoutMs); }),
+      ...(operation ? [operation] : []),
+      new Promise((resolve) => {
+        cancel = () => resolve(null);
+        timer = setTimeout(cancel, timeoutMs);
+        if (signal?.aborted) cancel();
+        else signal?.addEventListener("abort", cancel, { once: true });
+      }),
     ]);
   } finally {
     clearTimeout(timer);
+    signal?.removeEventListener("abort", cancel);
   }
 }
 
@@ -184,7 +195,12 @@ function extractBalance(expectedBcid) {
   const hasRemaining = new RegExp(remainingLabel, "i").test(bodyText) || /\bremaining\b/i.test(budgetText);
   const hasBudget = budgetStart >= 0 || hasRemaining
     || /你的.{0,16}预算为|已花费预算|\byour (?:[\w-]+\s+){0,3}budget\s+is\b|\bspent budget\b/i.test(bodyText);
-  const unlimited = /(?:^|\s)(?:不限|unlimited)(?=\s|[.!。]|$)/i.test(budgetText);
+  // Match a budget setting, not mentions of "unlimited" elsewhere on the page.
+  const budgetSetting = budgetStart < 0 ? "" : lines.slice(budgetStart, budgetStart + 2).join(" ");
+  const budgetSectionLines = budgetStart < 0 ? [] : lines.slice(budgetStart, budgetEnd >= 0 ? budgetEnd : undefined);
+  const unlimited = /^(?:预算\s*[:：]?\s*(?:你的(?:单次)?预算为\s*)?不限|budget\s*[:：]?\s*(?:your (?:one.time |daily |lifetime )?budget is\s+)?unlimited)(?=$|[\s.!。])/i.test(budgetSetting)
+    || budgetSectionLines.some((line) => /^(?:不限|unlimited)$/i.test(line));
+  const limitedEvidence = /已花费预算|\b(?:spent budget|budget spent)\b|预算为\s*[$\d]|\byour (?:[\w-]+\s+){0,3}budget is\s*[$\d]/i.test(bodyText);
   const amountAfterLabel = (text, label) => {
     // Only accept a USD amount directly after the label, without crossing another field.
     const pattern = new RegExp(
@@ -204,56 +220,109 @@ function extractBalance(expectedBcid) {
     return { status: "ok", type: "剩余预算", amount: remaining, source: "page", pageUrl };
   }
 
-  if (!hasRemaining && (unlimited || !hasBudget)) {
+  if (!hasRemaining && !limitedEvidence && unlimited) {
     const credit = amountAfterLabel(
       bodyText,
       "可用(?:信用|信任)额度|可借用(?:用)?额度|\\bavailable\\s+(?:credit|trust)(?:\\s+(?:balance|line|limit|amount))?\\b",
     );
     if (credit !== null) {
       return {
-        status: unlimited ? "ok" : "creditCandidate",
+        status: "ok",
         type: "可用信用额度", amount: credit, source: "page", pageUrl,
       };
     }
   }
 
-  const message = hasBudget && !unlimited
-    ? "尚未读取到剩余预算金额"
-    : "尚未读取到可用信用额度";
+  let message = "尚未确认预算模式";
+  if (unlimited) message = "尚未读取到可用信用额度";
+  else if (hasBudget) message = "尚未读取到剩余预算金额";
   return { status: "notfound", message, pageUrl, snippet, retryable: true };
 }
 
-async function queryOne(bcid, retry = false) {
-  if (!retry) {
-    const apiResult = await queryCapturedApi(bcid).catch(() => null);
-    if (apiResult) return apiResult;
+async function queryOne(bcid, retry, paymentQuery, apiHealth, batchSignal) {
+  if (batchSignal.aborted) return null;
+  if (retry || !paymentQuery?.requests?.length || Date.now() < apiHealth.cooldownUntil) {
+    return queryPaymentPage(bcid, retry, batchSignal);
   }
+
+  const controller = new AbortController();
+  const signal = AbortSignal.any([batchSignal, controller.signal]);
+  let apiSettled = false;
+  let failureRecorded = false;
+  const recordApiFailure = () => {
+    if (failureRecorded || signal.aborted) return;
+    failureRecorded = true;
+    if (Date.now() >= apiHealth.cooldownUntil && ++apiHealth.failures >= API_FAILURE_LIMIT) {
+      apiHealth.failures = 0;
+      apiHealth.cooldownUntil = Date.now() + API_COOLDOWN_MS;
+    }
+  };
+  const api = queryCapturedApi(bcid, paymentQuery, signal).catch(() => null).then((value) => {
+    apiSettled = true;
+    if (signal.aborted) return null;
+    if (value) {
+      apiHealth.failures = 0;
+      apiHealth.cooldownUntil = 0;
+    } else {
+      recordApiFailure();
+    }
+    return value;
+  });
+  let page;
+  try {
+    const fastResult = await withTimeout(api, API_HEAD_START_MS, signal);
+    if (fastResult || signal.aborted) return fastResult;
+    if (!apiSettled) recordApiFailure();
+
+    page = queryPaymentPage(bcid, retry, signal);
+    const first = await Promise.race([api, page]);
+    if (first?.status === "ok") return first;
+    // Preserve the API fallback when the page fails before the request finishes.
+    return (await withTimeout(api, API_TIMEOUT_MS, signal)) ?? (await page);
+  } finally {
+    controller.abort();
+    await page?.catch(() => {});
+  }
+}
+
+async function queryPaymentPage(bcid, retry, signal) {
+  if (signal?.aborted) return null;
   const now = Date.now();
   const startAt = Math.max(now, nextPaymentStartAt);
   nextPaymentStartAt = startAt + PAGE_START_GAP_MS;
-  if (startAt > now) await sleep(startAt - now);
+  if (startAt > now) await withTimeout(null, startAt - now, signal);
+  if (signal?.aborted) return null;
   const url = PAYMENT_BASE + bcid;
   let tabId;
   try {
-    const openingTab = chrome.tabs.create({ url, active: false });
-    const tab = await withTimeout(openingTab, 5000);
+    const openingTab = chrome.tabs.create({ url: "about:blank", active: false });
+    const tab = await withTimeout(openingTab, 5000, signal);
     tabId = tab?.id;
     if (tabId == null) {
       // A late tab still belongs to this attempt and must be closed.
       openingTab.then((lateTab) => {
         if (lateTab?.id != null) return chrome.tabs.remove(lateTab.id);
       }).catch(() => {});
+      if (signal?.aborted) return null;
       return { bcid, status: "error", message: "打开付款页超时", retryable: true };
     }
+    automaticCaptureTabs.set(tabId, bcid);
+    const navigation = await withTimeout(chrome.tabs.update(tabId, { url }), 5000, signal);
+    if (!navigation) throw new Error("打开付款页超时");
   } catch (e) {
+    if (tabId != null) {
+      automaticCaptureTabs.delete(tabId);
+      await withTimeout(chrome.tabs.remove(tabId), 1500).catch(() => {});
+    }
+    if (signal?.aborted) return null;
     return { bcid, status: "error", message: "打开页面失败：" + (e?.message || e), retryable: true };
   }
   const deadline = Date.now() + (retry ? RETRY_TIMEOUT_MS : PAYMENT_TIMEOUT_MS);
   let lastResult = null;
-  let creditCandidate = null;
-  let creditCandidateSince = 0;
+  let creditAmount;
+  let creditSince;
   try {
-    while (Date.now() < deadline) {
+    while (!signal?.aborted && Date.now() < deadline) {
       let res = null;
       try {
         const injection = chrome.scripting.executeScript({
@@ -262,7 +331,8 @@ async function queryOne(bcid, retry = false) {
           args: [bcid],
           injectImmediately: true,
         });
-        const results = await withTimeout(injection, Math.min(8000, Math.max(0, deadline - Date.now())));
+        const results = await withTimeout(injection, Math.min(8000, Math.max(0, deadline - Date.now())), signal);
+        if (signal?.aborted) return null;
         if (results === null) {
           return { bcid, status: "error", message: "付款页无响应", retryable: true };
         }
@@ -270,54 +340,76 @@ async function queryOne(bcid, retry = false) {
       } catch (e) {
         // tab 尚未就绪或正在跳转，继续等待
       }
-      if (res?.status === "creditCandidate") {
-        if (creditCandidate?.amount !== res.amount) creditCandidateSince = Date.now();
-        creditCandidate = res;
-        // Without a budget card, allow time for one to appear after credit loads.
-        if (Date.now() - creditCandidateSince >= 6000) return { ...res, status: "ok", bcid };
+      // A budget card can briefly display a default before its account data arrives.
+      if (res?.status === "ok" && res.type === "可用信用额度") {
+        if (creditAmount !== res.amount) {
+          creditAmount = res.amount;
+          creditSince = Date.now();
+        }
+        if (Date.now() - creditSince < 2500) res = null;
       } else {
-        creditCandidate = null;
+        creditAmount = undefined;
       }
-      if (res && res.status !== "creditCandidate") {
+      if (res) {
         res.bcid = bcid;
         // TikTok 的付款页是 SPA。初始页面可能已经有“付款/预算”外壳，
         // 但余额区仍在加载；不要把这次暂时的字段缺失当作最终结果。
-        if (res.status !== "notfound") return res;
+        if (res.status !== "notfound") return { ...res, queriedAt: Date.now() };
         lastResult = res;
       }
-      await sleep(Math.max(0, Math.min(1000, deadline - Date.now())));
+      const waitMs = Math.max(0, Math.min(500, deadline - Date.now()));
+      await withTimeout(null, waitMs, signal);
     }
+    if (signal?.aborted) return null;
     if (lastResult) {
       lastResult.message = "等待付款页超时：" + lastResult.message;
       return lastResult;
     }
     return { bcid, status: "error", message: "等待付款页超时", retryable: true };
   } finally {
+    automaticCaptureTabs.delete(tabId);
     await withTimeout(chrome.tabs.remove(tabId), 1500).catch(() => {});
   }
 }
 
-async function queryBatch(bcids, reportProgress = () => {}) {
+async function queryBatch(bcids, reportProgress = () => {}, batchSignal = new AbortController().signal) {
   const total = bcids.length;
   const results = new Array(total);
+  const retryIndexes = [];
   let nextIndex = 0;
+  let nextRetry = 0;
   let done = 0;
-  const queryTimes = new Array(total).fill(0);
+  const saved = await withTimeout(chrome.storage.local.get("paymentQuery"), 1200, batchSignal).catch(() => null);
+  const paymentQuery = saved?.paymentQuery;
+  const healthSaved = paymentQuery?.requests?.length
+    ? await withTimeout(chrome.storage.session.get("apiHealth"), 1200, batchSignal).catch(() => null)
+    : null;
+  const apiHealth = { failures: 0, cooldownUntil: 0, ...healthSaved?.apiHealth };
 
   async function runAccount(index, retry = false) {
     const bcid = bcids[index];
+    const firstAttempt = results[index];
     await reportProgress({ phase: retry ? "retrying" : "started", bcid, done, total });
     const startedAt = Date.now();
     try {
-      results[index] = await queryOne(bcid, retry);
+      results[index] = await queryOne(bcid, retry, paymentQuery, apiHealth, batchSignal);
     } catch (error) {
-      results[index] = { bcid, status: "error", message: "查询失败：" + (error?.message || error) };
+      results[index] = batchSignal?.aborted
+        ? { bcid, status: "cancelled", message: "已取消查询" }
+        : { bcid, status: "error", message: "查询失败：" + (error?.message || error) };
     } finally {
-      queryTimes[index] += Date.now() - startedAt;
-      results[index].queryMs = queryTimes[index];
+      const attemptMs = Date.now() - startedAt;
+      if (!results[index]) results[index] = { bcid, status: "cancelled", message: "已取消查询" };
+      results[index].queryMs = (firstAttempt?.queryMs ?? 0) + attemptMs;
+      if (results[index].status === "ok") results[index].queriedAt ??= Date.now();
+      if (retry) {
+        results[index].retryMs = attemptMs;
+        results[index].firstAttemptMessage = firstAttempt?.message || "首次查询失败";
+      }
     }
-    if (!retry && results[index].retryable) {
+    if (!batchSignal?.aborted && !retry && results[index].retryable) {
       await reportProgress({ phase: "retryQueued", bcid, done, total });
+      retryIndexes.push(index);
       return;
     }
     done += 1;
@@ -325,23 +417,50 @@ async function queryBatch(bcids, reportProgress = () => {}) {
   }
 
   async function runWorker() {
-    while (nextIndex < total) {
+    while (!batchSignal?.aborted && nextIndex < total) {
       await runAccount(nextIndex++);
+    }
+    // Once all first attempts have been dispatched, use free slots for retries.
+    while (!batchSignal?.aborted && nextRetry < retryIndexes.length) {
+      await runAccount(retryIndexes[nextRetry++], true);
     }
   }
 
   await Promise.all(Array.from({ length: Math.min(total, CONCURRENCY) }, runWorker));
-  const retryIndexes = results.map((result, index) => result.retryable ? index : -1).filter((index) => index >= 0);
-  let nextRetry = 0;
-  async function runRetryWorker() {
-    while (nextRetry < retryIndexes.length) await runAccount(retryIndexes[nextRetry++], true);
+  if (paymentQuery?.requests?.length) {
+    await withTimeout(chrome.storage.session.set({ apiHealth }), 1200, batchSignal).catch(() => {});
   }
-  await Promise.all(Array.from({ length: Math.min(retryIndexes.length, CONCURRENCY) }, runRetryWorker));
-  return results;
+  return bcids.map((bcid, index) => {
+    const result = results[index];
+    if (batchSignal.aborted && (!result || result.retryable)) {
+      return { bcid, status: "cancelled", message: "已取消查询" };
+    }
+    return result;
+  });
 }
 
 let latestBatch;
 const BATCH_STORAGE_KEY = "latestBalanceBatch";
+let activeBatchController;
+
+async function saveBalanceCache(cache, results) {
+  const successful = results.filter((entry) => entry.status === "ok" && Number.isFinite(entry.queriedAt));
+  if (!successful.length) return;
+  for (const entry of successful) {
+    cache[entry.bcid] = {
+      bcid: entry.bcid,
+      status: "ok",
+      type: entry.type,
+      amount: entry.amount,
+      source: entry.source,
+      queriedAt: entry.queriedAt,
+    };
+  }
+  const recent = Object.fromEntries(Object.entries(cache)
+    .sort(([, a], [, b]) => b.queriedAt - a.queriedAt)
+    .slice(0, MAX_CACHED_BALANCES));
+  await chrome.storage.local.set({ balanceCache: recent });
+}
 
 async function getLatestBatch() {
   if (latestBatch) return latestBatch;
@@ -349,16 +468,29 @@ async function getLatestBatch() {
   if (latestBatch) return latestBatch;
   const batch = saved[BATCH_STORAGE_KEY];
   if (batch?.status === "running") {
-    return { ...batch, status: "error", error: "浏览器中断了后台查询，请重新查询" };
+    return {
+      ...batch,
+      status: "cancelled",
+      pending: {},
+      results: batch.bcids.map((bcid, index) => batch.results[index] ?? {
+        bcid, status: "cancelled", message: "后台查询已中断",
+      }),
+    };
   }
   return batch;
 }
 
-async function runBalanceBatch(batch, bcids) {
+async function runBalanceBatch(batch, bcids, controller) {
   const saveStarted = withTimeout(chrome.storage.session.set({ [BATCH_STORAGE_KEY]: batch }), 1500).catch(() => {});
   chrome.storage.local.set({ lastBcids: batch.input }).catch(() => {});
-  let progressWrite = Promise.resolve();
-  const updateProgress = async ({ phase, bcid, done, result }) => {
+  const saved = await withTimeout(chrome.storage.local.get("balanceCache"), 1200, controller.signal).catch(() => null);
+  const cached = saved?.balanceCache || {};
+  batch.historicalResults = Object.fromEntries(batch.bcids
+    .filter((bcid) => cached[bcid]?.status === "ok")
+    .map((bcid) => [bcid, cached[bcid]]));
+  // Reopened popups read the live batch while snapshots are written in order.
+  let progressWrite = saveStarted;
+  const updateProgress = ({ phase, bcid, done, result }) => {
     batch.done = done;
     delete batch.pending[bcid];
     if (phase === "started" || phase === "retrying" || phase === "retryQueued") {
@@ -371,24 +503,58 @@ async function runBalanceBatch(batch, bcids) {
       chrome.storage.session.set({ [BATCH_STORAGE_KEY]: snapshot }),
       2000,
     )).catch(() => {});
-    await progressWrite;
-    try {
-      await chrome.runtime.sendMessage({ type: "batchProgress", batchId: batch.batchId, phase, bcid, done, total: batch.total }).catch(() => {});
-    } catch {
-      // The popup may be closed.
-    }
   };
   let outcome;
   try {
-    outcome = { status: "completed", results: await queryBatch(bcids, updateProgress) };
+    const queriedResults = await queryBatch(bcids, updateProgress, controller.signal);
+    const results = [...batch.results];
+    for (const result of queriedResults) {
+      const index = batch.bcids.indexOf(result.bcid);
+      if (index >= 0) results[index] = result;
+    }
+    batch.results = results;
+    outcome = {
+      status: controller.signal.aborted ? "cancelled" : "completed",
+      results,
+      retryCount: queriedResults.filter((result) => Number.isFinite(result.retryMs)).length,
+    };
+    if (saved) await saveBalanceCache(cached, queriedResults).catch(() => {});
   } catch (error) {
     outcome = { status: "error", error: error?.message || String(error) };
   }
   // Keep the batch available while its final snapshot is being saved.
-  await saveStarted;
+  await progressWrite;
   const finished = { ...batch, ...outcome, elapsedMs: Date.now() - batch.startedAt, pending: {} };
-  await withTimeout(chrome.storage.session.set({ [BATCH_STORAGE_KEY]: finished }), 1500).catch(() => {});
+  await chrome.storage.session.set({ [BATCH_STORAGE_KEY]: finished }).catch(() => {});
   latestBatch = finished;
+  if (activeBatchController === controller) activeBatchController = undefined;
+}
+
+function startBalanceBatch(input, bcids, targets = bcids, previousResults = []) {
+  const retryOnly = targets !== bcids;
+  const pendingIds = new Set(targets);
+  const controller = new AbortController();
+  activeBatchController = controller;
+  const batch = {
+    status: "running",
+    batchId: crypto.randomUUID(),
+    input,
+    bcids,
+    total: bcids.length,
+    targetTotal: targets.length,
+    retryOnly,
+    startedAt: Date.now(),
+    done: 0,
+    pending: {},
+    historicalResults: {},
+    results: bcids.map((bcid, index) => pendingIds.has(bcid) ? null : previousResults[index]),
+  };
+  latestBatch = batch;
+  runBalanceBatch(batch, targets, controller).catch((error) => {
+    latestBatch = { ...batch, status: "error", error: error?.message || String(error) };
+    activeBatchController = undefined;
+  });
+  return batch;
 }
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
@@ -408,21 +574,30 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       sendResponse({ error: "缺少可查询的广告户 ID" });
       return;
     }
-    latestBatch = {
-      status: "running",
-      batchId: typeof msg.batchId === "string" ? msg.batchId : "",
-      input: String(msg.input || ""),
-      bcids,
-      total: bcids.length,
-      startedAt: Date.now(),
-      done: 0,
-      pending: {},
-      results: new Array(bcids.length).fill(null),
-    };
+    sendResponse({ batch: startBalanceBatch(String(msg.input || ""), bcids) });
+    return;
+  }
+  if (msg?.type === "retryFailed") {
+    getLatestBatch().then((saved) => {
+      const previous = latestBatch || saved;
+      if (previous?.status === "running" || (previous && previous.batchId !== msg.batchId)) {
+        return sendResponse({ batch: previous });
+      }
+      if (!["completed", "cancelled"].includes(previous?.status)) {
+        return sendResponse({ error: "没有可重试的查询结果" });
+      }
+      const targets = previous.results.filter((entry) => entry && entry.status !== "ok").map((entry) => entry.bcid);
+      if (!targets.length) return sendResponse({ error: "没有需要重试的广告户" });
+      sendResponse({ batch: startBalanceBatch(previous.input, previous.bcids, targets, previous.results) });
+    }).catch(() => sendResponse({ error: "无法读取上一次查询结果" }));
+    return true;
+  }
+  if (msg?.type === "cancelBatch") {
+    if (latestBatch?.status === "running" && latestBatch.batchId === msg.batchId && activeBatchController) {
+      latestBatch.cancelRequested = true;
+      activeBatchController.abort();
+    }
     sendResponse({ batch: latestBatch });
-    runBalanceBatch(latestBatch, bcids).catch((error) => {
-      latestBatch = { ...latestBatch, status: "error", error: error?.message || String(error) };
-    });
     return;
   }
   if (msg && msg.type === "captureStart") {
@@ -436,7 +611,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const { captured, captureBcid } = await chrome.storage.session.get(["captured", "captureBcid"]);
       await chrome.storage.session.remove(["captureActive", "captureTabId", "captured", "captureBcid"]);
       if (!captured?.length || !captureBcid) return 0;
-      await chrome.storage.local.set({ paymentQuery: { requests: captured, sourceBcid: captureBcid } });
+      await chrome.storage.local.set({
+        paymentQuery: {
+          requests: captured.map((request) => ({ ...request, sourceBcid: captureBcid })),
+          sourceBcid: captureBcid,
+        },
+      });
       return captured.length;
     }).then((count) => sendResponse({ count }))
       .catch(() => sendResponse({ error: true }));
@@ -450,6 +630,26 @@ function queueCapture(operation) {
   const result = captureQueue.then(operation);
   captureQueue = result.catch(() => {});
   return result;
+}
+
+function paymentRequestKey(request, sourceBcid) {
+  const sourceId = new RegExp("(?<!\\d)" + sourceBcid + "(?!\\d)", "g");
+  return [request.method, request.url.replace(sourceId, "{advertiser_id}"), (request.body || "").replace(sourceId, "{advertiser_id}")].join("\n");
+}
+
+async function saveAutomaticRequest(request, sourceBcid) {
+  const saved = await chrome.storage.local.get("paymentQuery");
+  const paymentQuery = saved?.paymentQuery || {};
+  const reusableRequests = (Array.isArray(paymentQuery.requests) ? paymentQuery.requests : [])
+    .map((item) => ({ ...item, sourceBcid: item?.sourceBcid || paymentQuery.sourceBcid }))
+    .filter((item) => canReuseRequest(item, item.sourceBcid));
+  const incoming = { ...request, sourceBcid };
+  const incomingKey = paymentRequestKey(incoming, sourceBcid);
+  const requests = [incoming, ...reusableRequests
+    .filter((item) => paymentRequestKey(item, item.sourceBcid) !== incomingKey)];
+  await chrome.storage.local.set({
+    paymentQuery: { requests: requests.slice(0, 3), sourceBcid },
+  });
 }
 
 async function startCapture(bcid) {
@@ -472,19 +672,26 @@ async function startCapture(bcid) {
 chrome.webRequest.onBeforeRequest.addListener(
   (details) => {
     if (details.type !== "xmlhttprequest" || !isPaymentQuery(details.url, details.method)) return;
+    const automaticBcid = automaticCaptureTabs.get(details.tabId);
     queueCapture(async () => {
       const state = await chrome.storage.session.get(["captureActive", "captureTabId", "captureBcid", "captured"]);
-      if (!state.captureActive || details.tabId !== state.captureTabId) return;
+      const manualCapture = !!state.captureActive && details.tabId === state.captureTabId;
+      const sourceBcid = manualCapture ? state.captureBcid : automaticBcid;
+      if (!sourceBcid) return;
       const request = {
         method: details.method,
         url: details.url,
         body: requestBodyText(details.requestBody),
       };
-      if (!canReuseRequest(request, state.captureBcid)) return;
-      const list = state.captured || [];
-      if (list.some((item) => item.method === request.method && item.url === request.url && item.body === request.body)) return;
-      list.push(request);
-      await chrome.storage.session.set({ captured: list.slice(-3) });
+      if (!canReuseRequest(request, sourceBcid)) return;
+      if (manualCapture) {
+        const list = state.captured || [];
+        if (list.some((item) => item.method === request.method && item.url === request.url && item.body === request.body)) return;
+        list.push(request);
+        await chrome.storage.session.set({ captured: list.slice(-3) });
+        return;
+      }
+      await saveAutomaticRequest(request, sourceBcid);
     }).catch(() => {});
   },
   { urls: ["https://ads.tiktok.com/*"] },
